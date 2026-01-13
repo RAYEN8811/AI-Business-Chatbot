@@ -3,7 +3,11 @@ import re
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Any
 
+from dotenv import load_dotenv
 import streamlit as st
+
+# Load environment variables from .env file
+load_dotenv()
 import requests
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
@@ -20,11 +24,11 @@ try:
 except Exception:
     SentenceTransformer = None
 
-# Optional neural generation (OpenAI)
+# Optional neural generation (Google Gemini)
 try:
-    from openai import OpenAI
+    import google.generativeai as genai
 except Exception:
-    OpenAI = None
+    genai = None
 
 
 st.set_page_config(page_title="AI Business Builder: AI Chatbot", page_icon="🤖", layout="wide")
@@ -166,29 +170,48 @@ def build_prompt(question: str, contexts: List[Chunk]) -> Tuple[str, str]:
     return system, user
 
 
-def generate_with_openai(question: str, contexts: List[Chunk]) -> str:
-    if OpenAI is None:
+def generate_with_gemini(question: str, contexts: List[Chunk]) -> str:
+    if genai is None:
         return ""
-    key = os.getenv("OPENAI_API_KEY", "").strip()
+    key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
         return ""
-    client = OpenAI(api_key=key)
-    system, user = build_prompt(question, contexts)
-    resp = client.chat.completions.create(
-        model=os.getenv("OPENAI_CHAT_MODEL", "gpt-4.1-mini"),
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        temperature=0.3,
-    )
-    return resp.choices[0].message.content
+    try:
+        genai.configure(api_key=key)
+        model = genai.GenerativeModel(
+            model_name=os.getenv("GEMINI_MODEL", "gemini-1.5-flash"),
+            generation_config={"temperature": 0.3}
+        )
+        system, user = build_prompt(question, contexts)
+        # Combine system and user prompts for Gemini
+        full_prompt = f"{system}\n\n{user}"
+        resp = model.generate_content(full_prompt)
+        return resp.text
+    except Exception as e:
+        error_msg = str(e)
+        if "429" in error_msg or "ResourceExhausted" in error_msg or "quota" in error_msg.lower():
+            return ""  # Return empty to trigger retrieval-only fallback
+        # For other errors, also return empty to gracefully degrade
+        return ""
 
 
-def retrieval_only_answer(contexts: List[Chunk]) -> str:
+def retrieval_only_answer(contexts: List[Chunk], reason: str = "no_key") -> str:
     blocks = []
-    blocks.append("OpenAI generation is not enabled (no OPENAI_API_KEY).")
+    if reason == "no_key":
+        blocks.append("Gemini generation is not enabled (no GEMINI_API_KEY).")
+    elif reason == "quota_exceeded":
+        blocks.append("⚠️ **Gemini API quota exceeded.** Showing retrieval-only results.")
+        blocks.append("")
+        blocks.append("**Solutions:**")
+        blocks.append("- Wait a few minutes and try again (rate limits reset quickly)")
+        blocks.append("- Try a different model in .env file: `GEMINI_MODEL=gemini-1.5-flash`")
+        blocks.append("- Check your usage at: https://ai.dev/rate-limit")
+        blocks.append("")
     blocks.append("Here are the most relevant excerpts found from the online sources:\n")
     for i, c in enumerate(contexts, start=1):
         blocks.append(f"**[S{i}] {c.title}**\n\n{safe_trim(c.text, 800)}\n\n_Source: {c.url}_\n")
-    blocks.append("\nTo enable full synthesized answers: set `OPENAI_API_KEY` and restart Streamlit.")
+    if reason == "no_key":
+        blocks.append("\nTo enable full synthesized answers: set `GEMINI_API_KEY` in .env file and restart Streamlit.")
     return "\n".join(blocks)
 
 
@@ -256,9 +279,12 @@ def main():
 
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
-                answer = generate_with_openai(q, contexts)
+                answer = generate_with_gemini(q, contexts)
                 if not answer:
-                    answer = retrieval_only_answer(contexts)
+                    # Check if API key exists to determine reason for fallback
+                    has_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
+                    reason = "quota_exceeded" if has_key else "no_key"
+                    answer = retrieval_only_answer(contexts, reason)
             st.markdown(answer)
 
         st.session_state.messages.append({"role": "assistant", "content": answer})
